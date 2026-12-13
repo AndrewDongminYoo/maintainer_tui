@@ -25,10 +25,12 @@ function runCli(
   const configRoot = join(root, "config", "maintainer-tui");
   const configPath = join(configRoot, "config.json");
   const bin = join(root, "bin");
+  const cacheMarker = join(root, "cache-read");
   const ghMarker = join(root, "gh-called");
   const rendererMarker = join(root, "renderer-called");
   const initialMarker = join(root, "initial-snapshot");
   const preload = join(root, "guard.ts");
+  const configModulePath = join(import.meta.dir, "config.ts");
   const corePath = Bun.resolveSync("@opentui/core", import.meta.dir);
   const reactPath = Bun.resolveSync("@opentui/react", import.meta.dir);
 
@@ -52,6 +54,15 @@ function runCli(
 import { writeFileSync } from "node:fs";
 import * as core from ${JSON.stringify(corePath)};
 import * as react from ${JSON.stringify(reactPath)};
+import * as config from ${JSON.stringify(configModulePath)};
+const originalConfig = { ...config };
+mock.module(${JSON.stringify(configModulePath)}, () => ({
+  ...originalConfig,
+  readCache(maxAgeMs) {
+    writeFileSync(process.env.TEST_CACHE_MARKER, "read");
+    return originalConfig.readCache(maxAgeMs);
+  },
+}));
 const original = { ...core };
 const originalReact = { ...react };
 mock.module(${JSON.stringify(corePath)}, () => ({
@@ -88,9 +99,15 @@ Object.defineProperty(process.stdin, "isTTY", { value: true });
         timeout: 10_000,
         env: {
           ...process.env,
+          GH_CONFIG_DIR: join(root, "gh"),
+          GH_ENTERPRISE_TOKEN: undefined,
+          GH_TOKEN: undefined,
+          GITHUB_ENTERPRISE_TOKEN: undefined,
+          GITHUB_TOKEN: undefined,
           PATH: bin,
           XDG_CONFIG_HOME: join(root, "config"),
           XDG_CACHE_HOME: join(root, "cache"),
+          TEST_CACHE_MARKER: cacheMarker,
           TEST_GH_MARKER: ghMarker,
           TEST_RENDERER_MARKER: rendererMarker,
           TEST_INITIAL_MARKER: captureInitial ? initialMarker : "",
@@ -99,6 +116,7 @@ Object.defineProperty(process.stdin, "isTTY", { value: true });
     );
     return {
       ...result,
+      cacheRead: existsSync(cacheMarker),
       configPath,
       fixtureRoot: realpathSync(root),
       ghCalled: existsSync(ghMarker),
@@ -115,7 +133,7 @@ Object.defineProperty(process.stdin, "isTTY", { value: true });
 test.each(["--help", "--h", "--version"])(
   "%s succeeds without configuration or startup side effects",
   (flag) => {
-    const result = runCli([flag]);
+    const result = runCli([flag, "--filter=typo", "--sort"]);
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
@@ -125,16 +143,18 @@ test.each(["--help", "--h", "--version"])(
       expect(result.stdout).toStartWith("maintainer — GitHub maintenance dashboard\n");
       expect(result.stdout).toContain("--sort=activity|popular");
     }
+    expect(result.cacheRead).toBe(false);
     expect(result.ghCalled).toBe(false);
     expect(result.rendererCalled).toBe(false);
   },
 );
 
 test("help still takes precedence over version with malformed configuration", () => {
-  const result = runCli(["--version", "--help"]);
+  const result = runCli(["--version", "--help", "--filter", "--sort=typo"]);
   expect(result.status).toBe(0);
   expect(result.stdout).toStartWith("maintainer — GitHub maintenance dashboard\n");
   expect(result.stderr).toBe("");
+  expect(result.cacheRead).toBe(false);
   expect(result.ghCalled).toBe(false);
   expect(result.rendererCalled).toBe(false);
 });
@@ -293,6 +313,62 @@ function cachedSnapshot(): Snapshot {
   };
 }
 
+test.each([
+  ["filter", "all, attention, vuln, release", ["--filter=typo"]],
+  ["filter", "all, attention, vuln, release", ["--filter"]],
+  ["filter", "all, attention, vuln, release", ["--filter=all", "--filter="]],
+  ["sort", "activity, popular", ["--sort=typo"]],
+  ["sort", "activity, popular", ["--sort"]],
+  ["sort", "activity, popular", ["--sort=activity", "--sort="]],
+] as const)("invalid %s options (%j, %j) stop before reading the cache", (name, allowed, args) => {
+  const result = runCli(["--json", ...args], '{"roots":[]}', JSON.stringify(cachedSnapshot()));
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain(`--${name}`);
+  expect(result.stderr).toContain(allowed);
+  expect(result.stderr).toContain(`maintainer --json --${name}=${allowed.split(", ")[0]}`);
+  expect(result.cacheRead).toBe(false);
+  expect(result.ghCalled).toBe(false);
+  expect(result.rendererCalled).toBe(false);
+});
+
+test("invalid options stop a refresh and TUI startup before loading repository data", () => {
+  for (const args of [["--json", "--refresh", "--filter=typo"], ["--sort="]]) {
+    const result = runCli(args, '{"roots":[]}');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("maintainer --json --");
+    expect(result.cacheRead).toBe(false);
+    expect(result.ghCalled).toBe(false);
+    expect(result.rendererCalled).toBe(false);
+  }
+});
+
+test("valid filter and sort values affect the cached JSON listing", () => {
+  const snapshot = cachedSnapshot();
+  const repo = snapshot.repos[0]!;
+  snapshot.repos = [
+    repo,
+    { ...repo, nameWithOwner: "octocat/popular", stars: 3, pushedAt: "2025-12-01T00:00:00Z" },
+    { ...repo, nameWithOwner: "octocat/clean", stars: 5, vulnCount: 0 },
+  ];
+  const result = runCli(
+    ["--json", "--filter=vuln", "--sort=popular"],
+    '{"roots":[]}',
+    JSON.stringify(snapshot),
+  );
+  expect(result.status).toBe(0);
+  expect(result.stderr).toBe("");
+  expect(result.cacheRead).toBe(true);
+  expect(result.ghCalled).toBe(false);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    filter: "vuln",
+    sort: "popular",
+    repos: [{ nameWithOwner: "octocat/popular" }, { nameWithOwner: "octocat/example" }],
+  });
+});
+
 test.each([false, true])(
   "fresh cache is preserved in JSON and initial TUI props (empty=%s)",
   (empty) => {
@@ -305,10 +381,13 @@ test.each([false, true])(
     const json = runCli(["--json"], "{}", cache);
     expect(json.status).toBe(0);
     expect(json.stderr).toBe("");
+    expect(json.cacheRead).toBe(true);
     expect(json.ghCalled).toBe(false);
     const output = JSON.parse(json.stdout);
     expect(output.viewer).toBe(snapshot.viewer);
     expect(output.fetchedAt).toBe(new Date(snapshot.fetchedAt).toISOString());
+    expect(output.filter).toBe("all");
+    expect(output.sort).toBe("activity");
     expect(output.repos).toHaveLength(snapshot.repos.length);
     expect(output.attention).toEqual(snapshot.attention);
     expect(output.attentionLimitReached).toEqual(snapshot.attentionLimitReached);
